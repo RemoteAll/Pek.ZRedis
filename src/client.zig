@@ -566,6 +566,9 @@ pub const Client = struct {
 
     /// 与 C# `CheckLogin` / `CheckSelect` 对应的惰性握手。
     fn ensureReady(self: *Client, args: []const []const u8) Error!void {
+        // 热路径：正常命令（已登录且 DB 已选）直接返回，避免每条命令做命令名等比较。
+        if (self.logged_in and self.selected_db == self.cfg.db) return;
+
         const cmd = if (args.len > 0) args[0] else "";
         const skip_login = eqAny(cmd, &.{ "AUTH", "HELLO" });
 

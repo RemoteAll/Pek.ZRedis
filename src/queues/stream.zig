@@ -715,7 +715,7 @@ pub const RedisStream = struct {
             break :blk try self.redis.execute(&.{ "XRANGE", self.key, start, end, "COUNT", text });
         } else try self.redis.execute(&.{ "XRANGE", self.key, start, end });
         defer v.deinit(self.gpa);
-        return parseMessages(self.gpa, v);
+        return parseMessagesSteal(self.gpa, &v);
     }
 
     /// 时间段读取（按毫秒时间戳换算 Id）。
@@ -752,7 +752,7 @@ pub const RedisStream = struct {
 
         var v = try self.callBlocking(args.items, block_ms);
         defer v.deinit(self.gpa);
-        return parseXRead(self.gpa, v);
+        return parseXReadSteal(self.gpa, &v);
     }
 
     /// 消费组消费（`XREADGROUP`）。`id` 为 `>` 表示新消息，`0` 表示自身挂起。
@@ -788,7 +788,7 @@ pub const RedisStream = struct {
 
         var v = try self.callBlocking(args.items, block_ms);
         defer v.deinit(self.gpa);
-        return parseXRead(self.gpa, v);
+        return parseXReadSteal(self.gpa, &v);
     }
 
     /// 等待列表汇总（`XPENDING key group`）。
@@ -1089,6 +1089,104 @@ fn parseXRead(gpa: std.mem.Allocator, value: Value) Error![]Message {
     const entries = items[1].asArray() orelse return out.toOwnedSlice(gpa);
     for (entries) |entry| {
         const msg = (try parseEntry(gpa, entry)) orelse continue;
+        try out.append(gpa, msg);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// 从自有 RESP Value 中“偷走”标量字符串（置为 null，后续 Value.deinit 不再释放）。
+fn stealBytes(gpa: std.mem.Allocator, v: *Value) Error!?[]u8 {
+    switch (v.*) {
+        .bulk, .simple, .err, .verbatim, .big_number => |s| {
+            v.* = .null_;
+            return s;
+        },
+        .integer => |i| {
+            v.* = .null_;
+            return std.fmt.allocPrint(gpa, "{d}", .{i}) catch return error.OutOfMemory;
+        },
+        .double => |d| {
+            v.* = .null_;
+            return std.fmt.allocPrint(gpa, "{d}", .{d}) catch return error.OutOfMemory;
+        },
+        .boolean => |b| {
+            v.* = .null_;
+            return gpa.dupe(u8, if (b) "1" else "0") catch return error.OutOfMemory;
+        },
+        else => return null,
+    }
+}
+
+/// 低拷贝解析单条 Stream 消息：字段名/值直接接管 RESP 缓冲，容器数组仍由 Value.deinit 释放。
+fn parseEntrySteal(gpa: std.mem.Allocator, value: *Value) Error!?Message {
+    const items: []Value = switch (value.*) {
+        .array => |arr| arr,
+        else => return null,
+    };
+    if (items.len != 2) return null;
+
+    const id = (try stealBytes(gpa, &items[0])) orelse return null;
+    errdefer gpa.free(id);
+
+    const body_items: []Value = switch (items[1]) {
+        .array => |arr| arr,
+        else => {
+            gpa.free(id);
+            return null;
+        },
+    };
+    const body = gpa.alloc([]u8, body_items.len) catch return error.OutOfMemory;
+    var filled: usize = 0;
+    errdefer {
+        for (body[0..filled]) |s| gpa.free(s);
+        gpa.free(body);
+    }
+    for (body_items, 0..) |*item, i| {
+        body[i] = (try stealBytes(gpa, item)) orelse (gpa.alloc(u8, 0) catch return error.OutOfMemory);
+        filled += 1;
+    }
+    return Message{ .gpa = gpa, .id = id, .body = body };
+}
+
+fn parseMessagesSteal(gpa: std.mem.Allocator, value: *Value) Error![]Message {
+    var out: std.ArrayList(Message) = .empty;
+    errdefer {
+        for (out.items) |*m| m.deinit();
+        out.deinit(gpa);
+    }
+    const items: []Value = switch (value.*) {
+        .array => |arr| arr,
+        else => return out.toOwnedSlice(gpa),
+    };
+    for (items) |*item| {
+        const msg = (try parseEntrySteal(gpa, item)) orelse continue;
+        try out.append(gpa, msg);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn parseXReadSteal(gpa: std.mem.Allocator, value: *Value) Error![]Message {
+    var out: std.ArrayList(Message) = .empty;
+    errdefer {
+        for (out.items) |*m| m.deinit();
+        out.deinit(gpa);
+    }
+    const streams: []Value = switch (value.*) {
+        .array => |arr| arr,
+        else => return out.toOwnedSlice(gpa),
+    };
+    if (streams.len != 1) return out.toOwnedSlice(gpa);
+    const items: []Value = switch (streams[0]) {
+        .array => |arr| arr,
+        else => return out.toOwnedSlice(gpa),
+    };
+    if (items.len != 2) return out.toOwnedSlice(gpa);
+    const entries: []Value = switch (items[1]) {
+        .array => |arr| arr,
+        else => return out.toOwnedSlice(gpa),
+    };
+    for (entries) |*entry| {
+        const msg = (try parseEntrySteal(gpa, entry)) orelse continue;
         try out.append(gpa, msg);
     }
     return out.toOwnedSlice(gpa);

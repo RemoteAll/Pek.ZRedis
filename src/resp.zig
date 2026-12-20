@@ -135,16 +135,27 @@ pub const Value = union(enum) {
 
 /// 把命令编码为 RESP2 数组帧追加到 `out`（与 C# GetRequest 输出完全一致）。
 pub fn appendCommand(out: *std.ArrayList(u8), gpa: std.mem.Allocator, args: []const []const u8) !void {
-    try out.append(gpa, '*');
-    try appendInt(out, gpa, args.len);
-    try out.appendSlice(gpa, "\r\n");
+    // 一次预留：*N\r\n + 每个参数 $len\r\n<data>\r\n（长度数字按 12 字节估足，避免逐段扩容）。
+    var extra: usize = 1 + 16;
+    for (args) |arg| extra += arg.len + 24;
+    try out.ensureUnusedCapacity(gpa, extra);
+
+    out.appendAssumeCapacity('*');
+    appendIntAssumeCapacity(out, args.len);
+    out.appendSliceAssumeCapacity("\r\n");
     for (args) |arg| {
-        try out.append(gpa, '$');
-        try appendInt(out, gpa, arg.len);
-        try out.appendSlice(gpa, "\r\n");
-        try out.appendSlice(gpa, arg);
-        try out.appendSlice(gpa, "\r\n");
+        out.appendAssumeCapacity('$');
+        appendIntAssumeCapacity(out, arg.len);
+        out.appendSliceAssumeCapacity("\r\n");
+        out.appendSliceAssumeCapacity(arg);
+        out.appendSliceAssumeCapacity("\r\n");
     }
+}
+
+fn appendIntAssumeCapacity(out: *std.ArrayList(u8), value: anytype) void {
+    var buf: [24]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
+    out.appendSliceAssumeCapacity(text);
 }
 
 /// 独立帧（调用方释放）。
@@ -309,22 +320,35 @@ pub const Reader = struct {
         return b;
     }
 
-    /// 读一行（去掉 CRLF）到 `line_buf`。
+    /// 读一行（去掉 CRLF）到 `line_buf`。优先在当前缓冲内直接找 `\n`，避免逐字节函数调用。
     fn readLine(self: *Reader) Error!void {
         self.line_buf.clearRetainingCapacity();
         while (true) {
-            const b = try self.readByte();
-            if (b == '\n') break;
-            if (self.line_buf.items.len >= self.max_message_size) return error.MessageTooLarge;
-            self.line_buf.append(self.gpa, b) catch return error.Io;
-        }
-        if (self.line_buf.items.len > 0 and self.line_buf.items[self.line_buf.items.len - 1] == '\r') {
-            self.line_buf.items.len -= 1;
+            try self.ensure();
+            const seg = self.buf[self.start..self.end];
+            if (std.mem.indexOfScalar(u8, seg, '\n')) |idx| {
+                if (self.max_message_size != 0 and self.line_buf.items.len + idx > self.max_message_size) return error.MessageTooLarge;
+                self.line_buf.appendSlice(self.gpa, seg[0..idx]) catch return error.Io;
+                self.start += idx + 1;
+                if (self.line_buf.items.len > 0 and self.line_buf.items[self.line_buf.items.len - 1] == '\r') {
+                    self.line_buf.items.len -= 1;
+                }
+                return;
+            }
+            if (self.max_message_size != 0 and self.line_buf.items.len + seg.len >= self.max_message_size) return error.MessageTooLarge;
+            self.line_buf.appendSlice(self.gpa, seg) catch return error.Io;
+            self.start = self.end;
         }
     }
 
     fn readExactAlloc(self: *Reader, len: usize) Error![]u8 {
         if (self.max_message_size != 0 and len > self.max_message_size) return error.MessageTooLarge;
+        // 热路径：全部已在读缓冲内时直接复制一份，不再走 alloc+循环拷贝。
+        if (self.end - self.start >= len) {
+            const out = self.gpa.dupe(u8, self.buf[self.start .. self.start + len]) catch return error.Io;
+            self.start += len;
+            return out;
+        }
         const out = self.gpa.alloc(u8, len) catch return error.Io;
         errdefer self.gpa.free(out);
 

@@ -384,6 +384,27 @@ pub const RedisReliableQueue = struct {
         return if (self.redis.opts.db == 15) 0 else self.redis.opts.db + 1;
     }
 
+    /// 用 SCAN 收集匹配键（替代 KEYS，避免大库上阻塞 Redis 单线程）。
+    fn scanAllKeysAlloc(self: *RedisReliableQueue, pattern: []const u8) Error![][]u8 {
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |s| self.redis.gpa.free(s);
+            out.deinit(self.redis.gpa);
+        }
+        var cursor: u64 = 0;
+        while (true) {
+            const page = try self.redis.scan(cursor, pattern, 500);
+            defer self.redis.freeStrings(page.keys);
+            for (page.keys) |k| {
+                const copy = self.redis.gpa.dupe(u8, k) catch return error.OutOfMemory;
+                try out.append(self.redis.gpa, copy);
+            }
+            if (page.cursor == 0) break;
+            cursor = page.cursor;
+        }
+        return out.toOwnedSlice(self.redis.gpa);
+    }
+
     fn bumpConsumes(self: *RedisReliableQueue, delta: i64) void {
         self.mutex.lockUncancelable(self.redis.io);
         defer self.mutex.unlock(self.redis.io);
@@ -455,7 +476,7 @@ pub const RedisReliableQueue = struct {
         var total: i64 = 0;
         const status_pattern = try std.fmt.allocPrint(self.gpa, "{s}:Status:*", .{self.key});
         defer self.gpa.free(status_pattern);
-        const status_keys = try self.redis.keysRaw(status_pattern);
+        const status_keys = try self.scanAllKeysAlloc(status_pattern);
         defer self.redis.freeStrings(status_keys);
 
         var known_acks: std.ArrayList([]u8) = .empty;
@@ -493,7 +514,7 @@ pub const RedisReliableQueue = struct {
 
         const ack_pattern = try std.fmt.allocPrint(self.gpa, "{s}:Ack:*", .{self.key});
         defer self.gpa.free(ack_pattern);
-        const ack_keys = try self.redis.keysRaw(ack_pattern);
+        const ack_keys = try self.scanAllKeysAlloc(ack_pattern);
         defer self.redis.freeStrings(ack_keys);
         for (ack_keys) |k| {
             var known = false;
