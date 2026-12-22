@@ -167,6 +167,29 @@ pub const FullRedis = struct {
         return self.redis.increment(k, delta);
     }
 
+    /// 原子递增并保证 key 带 TTL（Lua：INCRBY + 无 TTL 则 EXPIRE），返回递增后的值。
+    /// 用于固定窗口限流，避免 `INCR` 与 `EXPIRE` 分成两条命令的竞态。
+    pub fn incrementWithExpire(self: *FullRedis, key: []const u8, delta: i64, ttl_seconds: i64) Error!i64 {
+        const k = try self.keyAlloc(key);
+        defer self.gpa.free(k);
+        var dbuf: [24]u8 = undefined;
+        const d = std.fmt.bufPrint(&dbuf, "{d}", .{delta}) catch return error.Config;
+        var tbuf: [24]u8 = undefined;
+        const t = std.fmt.bufPrint(&tbuf, "{d}", .{ttl_seconds}) catch return error.Config;
+        const script =
+            \\local v = redis.call('INCRBY', KEYS[1], ARGV[1])
+            \\if redis.call('TTL', KEYS[1]) < 0 then
+            \\  redis.call('EXPIRE', KEYS[1], ARGV[2])
+            \\end
+            \\return v
+        ;
+        const keys = [_][]const u8{k};
+        const args = [_][]const u8{ d, t };
+        var v = try self.redis.evalRaw(script, &keys, &args);
+        defer v.deinit(self.gpa);
+        return v.asInt() orelse 0;
+    }
+
     pub fn decrement(self: *FullRedis, key: []const u8, delta: i64) Error!i64 {
         const k = try self.keyAlloc(key);
         defer self.gpa.free(k);
